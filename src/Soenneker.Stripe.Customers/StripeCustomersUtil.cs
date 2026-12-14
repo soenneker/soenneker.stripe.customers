@@ -23,16 +23,18 @@ public sealed class StripeCustomersUtil(IStripeClientUtil client) : IStripeCusto
     public async ValueTask<List<Customer>?> GetAll(CancellationToken cancellationToken = default)
     {
         var api = await client.Get(cancellationToken);
-        var result = new List<Customer>();
+        List<Customer>? result = null;
+        var endpoint = api.V1.Customers;
         string? cursor = null;
         do
         {
-            var page = await api.V1.Customers.GetAsync(c => { c.QueryParameters.Limit = 100; c.QueryParameters.StartingAfter = cursor; }, cancellationToken);
+            var page = await endpoint.GetAsync(c => { c.QueryParameters.Limit = 100; c.QueryParameters.StartingAfter = cursor; }, cancellationToken);
             if (page?.Data is not { Count: > 0 }) break;
-            result.AddRange(page.Data);
+            if (result == null) result = page.Data;
+            else result.AddRange(page.Data);
             cursor = page.HasMore == true ? page.Data[^1].Id : null;
         } while (cursor != null);
-        return result;
+        return result ?? [];
     }
 
     public async ValueTask<Customer?> Get(string id, CancellationToken cancellationToken = default)
@@ -44,7 +46,7 @@ public sealed class StripeCustomersUtil(IStripeClientUtil client) : IStripeCusto
     public async ValueTask<Customer?> GetByUserId(string userId, CancellationToken cancellationToken = default)
     {
         var api = await client.Get(cancellationToken);
-        var page = await api.V1.Customers.Search.GetAsync(c => c.QueryParameters.Query = $"metadata[\"userId\"]:\"{userId}\"", cancellationToken);
+        var page = await api.V1.Customers.Search.GetAsync(c => { c.QueryParameters.Limit = 1; c.QueryParameters.Query = $"metadata[\"userId\"]:\"{userId}\""; }, cancellationToken);
         return page?.Data?.FirstOrDefault();
     }
 
