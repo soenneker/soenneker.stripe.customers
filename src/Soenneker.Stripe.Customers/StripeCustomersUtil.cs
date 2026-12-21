@@ -1,22 +1,28 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Kiota.Abstractions;
 using Soenneker.Stripe.Client;
 using Soenneker.Stripe.Client.Abstract;
 using Soenneker.Stripe.OpenApiClient.Models;
+using Soenneker.Stripe.OpenApiClient.V1.Customers;
 using Soenneker.Stripe.Customers.Abstract;
 
 namespace Soenneker.Stripe.Customers;
 
 public sealed class StripeCustomersUtil(IStripeClientUtil client) : IStripeCustomersUtil
 {
+    private static readonly string[] _customerFields =
+        ["email", "name", "description", "metadata", "phone", "invoice_prefix", "preferred_locales", "tax_exempt", "address", "shipping"];
+    private static readonly string[] _taxFields = ["ip_address"];
+    private static readonly string[] _invoiceFields = ["custom_fields", "footer", "rendering_options"];
+
     public async ValueTask<Customer?> Create(string email, string name, string userId, CancellationToken cancellationToken = default)
     {
         var api = await client.Get(cancellationToken);
         var options = new PostCustomersXWwwFormUrlencodedRequest { Email = email, Name = name };
-        options.Metadata = new() { PostCustomersXWwwFormUrlencodedRequestMetadataAnyOf1 = new() { AdditionalData = new Dictionary<string, object> { ["userId"] = userId } } };
+        options.Metadata = new() { PostCustomersXWwwFormUrlencodedRequestMetadataAnyOf1 = new() { AdditionalData = { ["userId"] = userId } } };
         return await api.V1.Customers.PostAsync(options, cancellationToken: cancellationToken);
     }
 
@@ -26,9 +32,15 @@ public sealed class StripeCustomersUtil(IStripeClientUtil client) : IStripeCusto
         List<Customer>? result = null;
         var endpoint = api.V1.Customers;
         string? cursor = null;
+        Action<RequestConfiguration<CustomersRequestBuilder.CustomersRequestBuilderGetQueryParameters>> configurePage = c =>
+        {
+            c.QueryParameters.Limit = 100;
+            c.QueryParameters.StartingAfter = cursor;
+        };
+
         do
         {
-            var page = await endpoint.GetAsync(c => { c.QueryParameters.Limit = 100; c.QueryParameters.StartingAfter = cursor; }, cancellationToken);
+            var page = await endpoint.GetAsync(configurePage, cancellationToken);
             if (page?.Data is not { Count: > 0 }) break;
             if (result == null) result = page.Data;
             else result.AddRange(page.Data);
@@ -47,7 +59,7 @@ public sealed class StripeCustomersUtil(IStripeClientUtil client) : IStripeCusto
     {
         var api = await client.Get(cancellationToken);
         var page = await api.V1.Customers.Search.GetAsync(c => { c.QueryParameters.Limit = 1; c.QueryParameters.Query = $"metadata[\"userId\"]:\"{userId}\""; }, cancellationToken);
-        return page?.Data?.FirstOrDefault();
+        return page?.Data is { Count: > 0 } data ? data[0] : null;
     }
 
     public async ValueTask Delete(string id, string email, CancellationToken cancellationToken = default)
@@ -71,23 +83,39 @@ public sealed class StripeCustomersUtil(IStripeClientUtil client) : IStripeCusto
     public async ValueTask<Customer?> Update(Customer customer, CancellationToken cancellationToken = default)
     {
         var options = StripeModelUtil.SelectFields(customer, PostCustomersCustomerXWwwFormUrlencodedRequest.CreateFromDiscriminatorValue,
-            "email", "name", "description", "metadata", "phone", "invoice_prefix", "preferred_locales", "tax_exempt", "address", "shipping");
+            _customerFields);
         if (customer.Tax != null)
             options.Tax = StripeModelUtil.SelectFields(customer.Tax,
-                PostCustomersCustomerXWwwFormUrlencodedRequestTax.CreateFromDiscriminatorValue, "ip_address");
+                PostCustomersCustomerXWwwFormUrlencodedRequestTax.CreateFromDiscriminatorValue, _taxFields);
         if (customer.InvoiceSettings != null)
         {
             options.InvoiceSettings = StripeModelUtil.SelectFields(customer.InvoiceSettings,
                 PostCustomersCustomerXWwwFormUrlencodedRequestInvoiceSettings.CreateFromDiscriminatorValue,
-                "custom_fields", "footer", "rendering_options");
-            options.InvoiceSettings.DefaultPaymentMethod = customer.InvoiceSettings.DefaultPaymentMethod.GetId();
+                _invoiceFields);
+            options.InvoiceSettings.DefaultPaymentMethod = GetPaymentMethodId(customer.InvoiceSettings.DefaultPaymentMethod);
         }
         var api = await client.Get(cancellationToken);
         return await api.V1.Customers[customer.Id!].PostAsync(options, cancellationToken: cancellationToken);
     }
 
     public async ValueTask<string?> GetDefaultPaymentMethodId(string id, CancellationToken cancellationToken = default) =>
-        (await Get(id, cancellationToken))?.InvoiceSettings?.DefaultPaymentMethod.GetId();
+        GetPaymentMethodId((await Get(id, cancellationToken))?.InvoiceSettings?.DefaultPaymentMethod);
+
+    private static string? GetPaymentMethodId(InvoiceSettingCustomerSettingDefaultPaymentMethod? value)
+    {
+        if (value is null)
+            return null;
+        if (value.AdditionalData is { Count: 0 })
+        {
+            if (value.PaymentMethod is null && value.String is not null)
+                return value.String;
+            if (value.String is null && value.PaymentMethod is { AdditionalData.Count: 0 } method)
+                return method.Id;
+        }
+
+        // Keep the generated serializer's behavior for unknown or ambiguous union values.
+        return value.GetId();
+    }
 
     public async ValueTask UpdateDefaultPaymentMethod(string id, string paymentMethodId, CancellationToken cancellationToken = default)
     {
